@@ -152,10 +152,10 @@ SQLite persistence and call reservations allow the dispatcher to resume from sto
 
 A restart test was performed using Ctrl+C while keeping the mock provider running. The dispatcher resumed processing and generated a final CSV matching the provider's results.
 
+A forced-process-stop recovery test was also performed in a separate validation copy using provider seed 42 and `--failure-scale 1`. The dispatcher was stopped during dispatch and restarted against the same SQLite database while the provider remained running. It completed and wrote `final_state.csv`; all 200 rows matched `/admin/leads`, with zero active calls and zero reported violations. This verifies forced-stop recovery on Windows; it was not a literal Unix `kill -9` test.
+
 **Known limitations:**
 
-- A forced `kill -9` restart has not yet been verified.
-- An unseen provider seed has not yet been tested.
 - A prolonged provider API outage does not have a separate durable backoff policy.
 
 ## Testing
@@ -168,8 +168,7 @@ The following checks were performed:
 - **Webhook handling:** Signature verification, duplicate handling, and lost-result recovery were implemented and tested.
 - **Final-state validation:** Generated CSV output was compared against the provider's `/admin/leads` results.
 - **Restart testing:** Ctrl+C interruption and subsequent dispatcher restart were tested while the provider remained running.
-
-A forced `kill -9` restart and execution against an unseen provider seed remain unverified.
+- **Forced-stop recovery and unseen-seed validation:** With seed 42 and `--failure-scale 1`, the dispatcher was stopped during dispatch, restarted using the same database, and completed. Its 200-row CSV matched all provider lead records.
 
 ## Results
 
@@ -187,10 +186,22 @@ The generated `final_state.csv` contained all 200 leads and matched the provider
 
 The provider reported zero violations during this execution.
 
+### Forced-stop recovery and unseen-seed run
+
+| Metric | Result |
+|---|---:|
+| Provider seed | 42 (unseen before this validation) |
+| Failure scale | 1 |
+| Total provider calls at completion | 408 |
+| Active calls at completion | 0 |
+| Reported violations | 0 |
+| Final CSV rows | 200 |
+| Final CSV/provider comparison | Exact match; no missing, extra, or duplicate records |
+
 ## If I Had Another Day
 
-1. Perform forced `kill -9` restart tests at different points during dispatch and recovery.
-2. Test additional unseen provider seeds to validate correctness under different call outcomes.
+1. Perform additional forced-stop recovery tests at different points during dispatch and on other platforms.
+2. Test more unseen provider seeds to validate correctness under different call outcomes.
 3. Introduce a durable exponential backoff strategy for prolonged provider API outages.
 4. Improve structured logging and per-campaign progress visibility.
 5. Expand integration testing around concurrent dispatch and webhook/reconciliation race conditions.
