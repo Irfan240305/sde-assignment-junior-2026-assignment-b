@@ -1,39 +1,196 @@
 # Submission
 
-> Replace everything in _italics_. Be concise: bullet points are fine. We read every word.
-
 ## Candidate
-- **Name:** _
-- **Assignment chosen:** _A (Data) / B (Workflow)_
-- **Time spent (honest estimate):** _e.g. 7h_
 
-## How to run
-```bash
-# exact commands from a clean clone: setup, run, test
+- **Name:** Irfan Ahmed
+- **Assignment chosen:** B (Workflow) – Durable Campaign Dispatcher
+- **Time spent:** 7 Hours
+
+## How to Run
+
+The following commands are for Windows PowerShell and assume Python 3.11+.
+
+### 1. Set up the environment
+
+From the repository root:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+### 2. Start the mock telephony provider
+
+Open Terminal 1 from the repository root:
+
+```powershell
+Set-Location .\assignment-b-workflow
+& ..\.venv\Scripts\python.exe -m mock_telephony --failure-scale 0
+```
+
+The mock provider will be available at:
+
+```text
+http://127.0.0.1:8099
+```
+
+### 3. Start the dispatcher
+
+Open Terminal 2 from the repository root:
+
+```powershell
+.\.venv\Scripts\python.exe -m solution.dispatcher.main
+```
+
+### 4. Run the tests
+
+From the repository root:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest solution\tests -q
 ```
 
 ## Design
-_Your architecture in a few paragraphs, plus a diagram if it helps. For A: your database schema
-and why. For B: your lead state machine (ASCII or Mermaid) and how you guarantee at-most-once
-dialling._
 
-## Decisions & assumptions
-_Every place where you made a call the spec didn't make for you, and why._
+The dispatcher is implemented as a Python service using SQLite in WAL mode for durable state management.
 
-| Decision | Why | Alternative considered |
+The database persists campaign information, leads, call attempts, webhook events, and globally blocked DND phone numbers. Transactions are used to reserve calls and update lead state before and after interacting with the telephony provider.
+
+Each campaign and lead attempt is assigned a stable request ID. This allows the dispatcher to safely retry requests and reconcile uncertain outcomes without creating duplicate calls.
+
+The scheduling component evaluates:
+
+- Campaign calling windows and regulatory calling hours in IST.
+- Allowed calling weekdays.
+- Tenant-level concurrency limits shared across campaigns.
+- Active calls to the same phone number.
+- Maximum accepted attempts per lead.
+- Retry eligibility based on the previous call's ending time.
+- Callback eligibility based on the requested callback time.
+- Global DND restrictions.
+
+The dispatcher follows the required scheduling priority:
+
+1. Due callbacks.
+2. Eligible retries.
+3. Fresh leads.
+
+### Lead Lifecycle
+
+```text
+                     PENDING
+                        |
+                        v
+                     RESERVED
+                        |
+                        v
+              PROVIDER ACCEPTED
+                        |
+                        v
+                      ACTIVE
+                        |
+                        v
+                       ENDED
+                        |
+          +-------------+-------------+
+          |             |             |
+          v             v             v
+       TERMINAL      CALLBACK      RETRYABLE
+       OUTCOME       REQUESTED      OUTCOME
+          |             |             |
+          v             v             v
+      COMPLETED     PENDING       PENDING
+                    CALLBACK       RETRY
+                        |             |
+                        +------+------+
+                               |
+                               v
+                            RESERVED
+
+Additional final-state conditions:
+
+- Maximum attempts reached without a terminal disposition -> EXHAUSTED
+- Phone number globally blocked by DND -> DND_BLOCKED
+```
+
+The implementation uses stable request IDs, persistent reservations, webhook deduplication, and provider reconciliation to handle failures between dispatch decisions and provider responses.
+
+## Decisions and Assumptions
+
+| Decision | Reason | Alternative considered |
 |---|---|---|
-| _ | _ | _ |
+| SQLite with WAL mode and transactions | Provides durable state and transactional updates without requiring an additional database service | PostgreSQL or Temporal |
+| Stable request ID per lead attempt | Allows safe retries and reconciliation after ambiguous provider responses | Generating a new ID for every HTTP request |
+| Count attempts only after provider acceptance | Follows the assignment's definition of an accepted attempt | Counting every outgoing request |
+| Prioritize callbacks over retries and fresh leads | Follows the scheduling requirements and respects customer callback requests | FIFO scheduling |
+| Persist webhook events and lead state | Supports duplicate handling and recovery after interruptions | Keeping state only in memory |
 
-## Failure modes considered
-_What can go wrong and how your solution handles it (bad input, re-runs, crashes, timeouts,
-duplicates...). Also list anything you know is **not** handled._
+## Failure Modes Considered
+
+### Provider failures
+
+- **503 responses:** Treated as requests that were not placed. They do not increment the accepted attempt count.
+- **Ambiguous 504 responses:** The dispatcher looks up the stable request ID to determine whether the provider accepted the call.
+- **Network timeouts:** The existing reservation and request ID are retained while the dispatcher reconciles the provider's state.
+
+### Webhook handling
+
+- Incoming webhooks are verified using HMAC-SHA256 signatures.
+- Duplicate webhook events are handled idempotently.
+- Provider polling is used to recover call results when webhooks are lost.
+
+### Scheduling and compliance
+
+- Calling windows and regulatory restrictions are checked before dispatch.
+- Tenant concurrency and active phone restrictions are enforced.
+- Retry delays and callback eligibility are evaluated before scheduling another call.
+- Global DND restrictions prevent subsequent calls to blocked phone numbers.
+
+### Process interruption
+
+SQLite persistence and call reservations allow the dispatcher to resume from stored state after a process interruption.
+
+A restart test was performed using Ctrl+C while keeping the mock provider running. The dispatcher resumed processing and generated a final CSV matching the provider's results.
+
+**Known limitations:**
+
+- A forced `kill -9` restart has not yet been verified.
+- An unseen provider seed has not yet been tested.
+- A prolonged provider API outage does not have a separate durable backoff policy.
 
 ## Testing
-_What you tested, what you didn't, and why._
+
+The following checks were performed:
+
+- **Unit tests:** 23 tests passed using `pytest solution\tests -q`.
+- **Scheduling:** Calling-window calculations, retry eligibility, callback scheduling, and priority ordering were tested.
+- **Provider integration:** Clean and injected-failure runs were performed.
+- **Webhook handling:** Signature verification, duplicate handling, and lost-result recovery were implemented and tested.
+- **Final-state validation:** Generated CSV output was compared against the provider's `/admin/leads` results.
+- **Restart testing:** Ctrl+C interruption and subsequent dispatcher restart were tested while the provider remained running.
+
+A forced `kill -9` restart and execution against an unseen provider seed remain unverified.
 
 ## Results
-_For A: timings, and anything surprising in the data. For B: your `/admin/report` summary from
-a full run, ideally one that includes a `kill -9`._
 
-## If I had another day
-_What you'd do next, in priority order._
+The completed provider run reported:
+
+| Metric | Result |
+|---|---:|
+| Total provider calls | 407 |
+| Active calls at completion | 0 |
+| Reported violations | 0 |
+| Final CSV rows | 200 |
+| Final CSV/provider comparison | Matched |
+
+The generated `final_state.csv` contained all 200 leads and matched the provider's expected final states for the verified run.
+
+The provider reported zero violations during this execution.
+
+## If I Had Another Day
+
+1. Perform forced `kill -9` restart tests at different points during dispatch and recovery.
+2. Test additional unseen provider seeds to validate correctness under different call outcomes.
+3. Introduce a durable exponential backoff strategy for prolonged provider API outages.
+4. Improve structured logging and per-campaign progress visibility.
+5. Expand integration testing around concurrent dispatch and webhook/reconciliation race conditions.
